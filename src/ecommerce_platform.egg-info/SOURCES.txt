@@ -1,0 +1,9 @@
+pyproject.toml
+src/ecommerce_platform/__init__.py
+src/ecommerce_platform/config.py
+src/ecommerce_platform.egg-info/PKG-INFO
+src/ecommerce_platform.egg-info/SOURCES.txt
+src/ecommerce_platform.egg-info/dependency_links.txt
+src/ecommerce_platform.egg-info/top_level.txt
+src/ecommerce_platform/storage/__init__.py
+src/ecommerce_platform/storage/s3_client.py

@@ -1,0 +1,3 @@
+ecommerce_platform
+ingestion
+processing
