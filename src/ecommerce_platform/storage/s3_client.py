@@ -60,7 +60,14 @@ class S3StorageClient:
 
         return boto3.client("s3", **client_kwargs)
 
-    def upload_file(self, local_path: str | Path, bucket: str, object_key: str) -> None:
+    def upload_file(
+        self,
+        local_path: str | Path,
+        bucket: str,
+        object_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        """Upload a local file to S3 with optional user-defined metadata."""
         path = Path(local_path)
 
         if not path.exists():
@@ -69,8 +76,12 @@ class S3StorageClient:
         if not path.is_file():
             raise IsADirectoryError(f"Expected a file, but got a directory: {path}")
 
+        upload_kwargs: dict[str, Any] = {}
+        if metadata:
+            upload_kwargs["ExtraArgs"] = {"Metadata": metadata}
+
         try:
-            self._client.upload_file(str(path), bucket, object_key)
+            self._client.upload_file(str(path), bucket, object_key, **upload_kwargs)
             logger.info("Uploaded '%s' to 's3://%s/%s'", path, bucket, object_key)
         except ClientError as exc:
             error_code = exc.response.get("Error", {}).get("Code", "Unknown")
@@ -95,6 +106,47 @@ class S3StorageClient:
             )
             raise S3StorageError(
                 f"BotoCore error uploading '{path}' to 's3://{bucket}/{object_key}'"
+            ) from exc
+
+    def get_object_metadata(
+        self,
+        bucket: str,
+        object_key: str,
+    ) -> dict[str, Any]:
+        """Fetch S3 object metadata via head_object (ContentLenght, ETag, Metadata, etc.)."""
+        try:
+            response: dict[str, Any] = self._client.head_object(
+                Bucket=bucket,
+                Key=object_key,
+            )
+            logger.debug(
+                "Retrieved metadata for 's3://%s/%s' (size=%s)",
+                bucket,
+                object_key,
+                response.get("ContentLength"),
+            )
+            return response
+        except ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code", "Unknows")
+            logger.error(
+                "ClientError fetching metadata for 's3://%s/%s' (code=%s)",
+                bucket,
+                object_key,
+                error_code,
+            )
+            raise S3StorageError(
+                f"Failed to fetch metadata for 's3://{bucket}/{object_key}' "
+                f"(code={error_code})"
+            ) from exc
+        except BotoCoreError as exc:
+            logger.error(
+                "BotoCore error fetching metadata for 's3://%s/%s': %s",
+                bucket,
+                object_key,
+                exc,
+            )
+            raise S3StorageError(
+                f"BotoCore error fetching metadata for 's3://{bucket}/{object_key}'"
             ) from exc
 
     def download_file(

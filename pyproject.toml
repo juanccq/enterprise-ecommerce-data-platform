@@ -16,3 +16,7 @@ testpaths = ["tests"]
 markers = [
     "integration: tests that require a running LocalStack instance"
 ]
+
+[[tool.mypy.overrides]]
+module = ["boto3", "boto3.*", "botocore", "botocore.*"]
+ignore_missing_imports = true

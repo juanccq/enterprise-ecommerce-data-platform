@@ -1,5 +1,7 @@
 import logging
+import os
 from pathlib import Path
+from urllib.parse import urlparse
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -10,6 +12,7 @@ from ecommerce_platform.config import S3Config
 from ecommerce_platform.storage.s3_client import S3StorageClient, S3StorageError
 
 LOGGER_NAME = "ecommerce_platform.storage.s3_client"
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "localstack"}
 
 
 def _make_client_error(code: str, operation_name: str = "S3Operation") -> ClientError:
@@ -17,6 +20,29 @@ def _make_client_error(code: str, operation_name: str = "S3Operation") -> Client
         error_response={"Error": {"Code": code, "Message": f"Simulated {code}"}},
         operation_name=operation_name,
     )
+
+
+@pytest.fixture(scope="module")
+def s3_config() -> S3Config:
+    """Load S3Config and verify it targets LocalStack, never real AWS."""
+
+    endpoint_url = os.getenv("S3_ENDPOINT_URL", "").strip()
+
+    if not endpoint_url:
+        pytest.skip(
+            "S3_ENDPOINT_URL is not set; skipping LocalStack integration tests."
+        )
+
+    config = S3Config.from_env()
+
+    parsed = urlparse(config.endpoint_url)
+    if parsed.hostname not in LOCAL_HOSTS:
+        pytest.fail(
+            f"Refusing to run integration tests against non-local endpoint: "
+            f"{config.endpoint_url!r}"
+        )
+
+    return config
 
 
 @pytest.fixture
@@ -416,3 +442,80 @@ def test_upload_file_wraps_s3_upload_failed_error(
 
     assert exc_info.value.__cause__ is original_exc
     assert any(record.levelno == logging.ERROR for record in caplog.records)
+
+
+def test_upload_file_with_metadata_passes_extra_args(
+    tmp_path: Path,
+    s3_config: S3Config,
+) -> None:
+    local_file = tmp_path / "orders.csv"
+    local_file.write_text("order_id\n1\n", encoding="utf-8")
+
+    mock_client = MagicMock()
+    storage = S3StorageClient(config=s3_config, client=mock_client)
+    metadata = {
+        "sha256": "abc123",
+        "snapshot-id": "snap-001",
+    }
+
+    storage.upload_file(
+        local_file,
+        "olist-ecommerce-bronze",
+        "raw/orders.csv",
+        metadata=metadata,
+    )
+
+    mock_client.upload_file.assert_called_once_with(
+        str(local_file),
+        "olist-ecommerce-bronze",
+        "raw/orders.csv",
+        ExtraArgs={"Metadata": metadata},
+    )
+
+
+def test_get_object_metadata_returns_head_object_response(
+    s3_config: S3Config,
+) -> None:
+    expected_response = {
+        "ContentLength": 128,
+        "ETag": '"d41d8cd98f00b204e9800998ecf8427e"',
+        "Metadata": {
+            "sha256": "abc123",
+            "snapshot-id": "snap-001",
+        },
+    }
+    mock_client = MagicMock()
+    mock_client.head_object.return_value = expected_response
+    storage = S3StorageClient(config=s3_config, client=mock_client)
+
+    result = storage.get_object_metadata("olist-ecommerce-bronze", "raw/orders.csv")
+
+    assert result == expected_response
+    mock_client.head_object.assert_called_once_with(
+        Bucket="olist-ecommerce-bronze", Key="raw/orders.csv"
+    )
+
+
+def test_get_object_metadata_raises_storage_error_on_client_error(
+    s3_config: S3Config,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.head_object.side_effect = ClientError(
+        error_response={"Error": {"Code": "404", "Message": "Not Found"}},
+        operation_name="HeadObject",
+    )
+    storage = S3StorageClient(config=s3_config, client=mock_client)
+
+    with pytest.raises(S3StorageError, match="404"):
+        storage.get_object_metadata("olist-ecommerce-bronze", "missing.csv")
+
+
+def test_get_object_metadata_raises_storage_error_on_botocore_error(
+    s3_config: S3Config,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.head_object.side_effect = BotoCoreError()
+    storage = S3StorageClient(config=s3_config, client=mock_client)
+
+    with pytest.raises(S3StorageError, match="BotoCore error"):
+        storage.get_object_metadata("olist-ecommerce-bronze", "raw/orders.csv")

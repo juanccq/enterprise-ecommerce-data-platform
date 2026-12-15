@@ -130,9 +130,7 @@ def build_manifest(
     """Inspect a source directory and build a deterministic DatasetManifest."""
 
     if not source or not source.strip():
-        raise ManifestValidationError(
-            "source must be a non-empty string."
-        )
+        raise ManifestValidationError("source must be a non-empty string.")
 
     _validate_source_dir(source_dir)
     sorted_filenames = _validate_expected_files(source_dir, expected_files)

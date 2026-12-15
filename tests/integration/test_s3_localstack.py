@@ -1,3 +1,4 @@
+import hashlib
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -7,7 +8,7 @@ from uuid import uuid4
 import pytest
 
 from ecommerce_platform.config import S3Config
-from ecommerce_platform.storage.s3_client import S3StorageClient
+from ecommerce_platform.storage.s3_client import S3StorageClient, S3StorageError
 
 pytestmark = pytest.mark.integration
 
@@ -146,3 +147,46 @@ def test_upload_missing_local_file_raises_file_not_found(
         storage.upload_file(missing_file, s3_config.bucket_bronze, key)
 
     assert storage.object_exists(s3_config.bucket_bronze, key) is False
+
+
+def test_upload_with_metadata_and_get_object_metadata(
+    s3_config: S3Config,
+    storage: S3StorageClient,
+    test_prefix: str,
+    tmp_path: Path,
+) -> None:
+    payload = b"order_id,amount\n1,49.90\n2,86.00\n"
+    source = tmp_path / "orders.csv"
+    source.write_bytes(payload)
+
+    expected_sha256 = hashlib.sha256(payload).hexdigest()
+    expected_snapshot_id = "test-snapshot-12345"
+    key = f"{test_prefix}metadata/orders.csv"
+
+    storage.upload_file(
+        source,
+        s3_config.bucket_bronze,
+        key,
+        metadata={
+            "sha256": expected_sha256,
+            "snapshot-id": expected_snapshot_id,
+        },
+    )
+
+    meta = storage.get_object_metadata(s3_config.bucket_bronze, key)
+
+    assert meta["ContentLength"] == len(payload)
+    assert meta["ETag"]
+    assert meta["Metadata"]["sha256"] == expected_sha256
+    assert meta["Metadata"]["snapshot-id"] == expected_snapshot_id
+
+
+def test_get_object_metadata_missing_object_raises_storage_error(
+    s3_config: S3Config,
+    storage: S3StorageClient,
+    test_prefix: str,
+) -> None:
+    missing_key = f"{test_prefix}metadata/does-not-exists.csv"
+
+    with pytest.raises(S3StorageError):
+        storage.get_object_metadata(s3_config.bucket_bronze, missing_key)
