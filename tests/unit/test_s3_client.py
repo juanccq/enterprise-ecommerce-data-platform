@@ -1,8 +1,8 @@
 import logging
 import os
 from pathlib import Path
-from urllib.parse import urlparse
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlparse
 
 import pytest
 from boto3.exceptions import S3UploadFailedError
@@ -519,3 +519,40 @@ def test_get_object_metadata_raises_storage_error_on_botocore_error(
 
     with pytest.raises(S3StorageError, match="BotoCore error"):
         storage.get_object_metadata("olist-ecommerce-bronze", "raw/orders.csv")
+
+
+def test_delete_object_calls_boto3_delete_object(s3_config: S3Config) -> None:
+    mock_client = MagicMock()
+    storage = S3StorageClient(config=s3_config, client=mock_client)
+
+    storage.delete_object("olist-ecommerce-bronze", "raw/orders.csv")
+
+    mock_client.delete_object.assert_called_once_with(
+        Bucket="olist-ecommerce-bronze",
+        Key="raw/orders.csv",
+    )
+
+
+def test_delete_object_raises_storage_error_on_client_error(
+    s3_config: S3Config,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.delete_object.side_effect = ClientError(
+        error_response={"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+        operation_name="DeleteObject",
+    )
+    storage = S3StorageClient(config=s3_config, client=mock_client)
+
+    with pytest.raises(S3StorageError, match="AccessDenied"):
+        storage.delete_object("olist-ecommerce-bronze", "raw/orders.csv")
+
+
+def test_delete_object_raises_storage_error_on_botocore_error(
+    s3_config: S3Config,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.delete_object.side_effect = BotoCoreError()
+    storage = S3StorageClient(config=s3_config, client=mock_client)
+
+    with pytest.raises(S3StorageError, match="BotoCore error"):
+        storage.delete_object("olist-ecommerce-bronze", "raw/orders.csv")

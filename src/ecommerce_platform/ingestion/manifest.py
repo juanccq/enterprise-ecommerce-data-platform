@@ -91,7 +91,7 @@ def _validate_expected_files(
     return sorted_filenames
 
 
-def _calculate_sha256(
+def calculate_sha256(
     file_path: Path,
     chunk_size: int = CHUNK_SIZE_BYTES,
 ) -> str:
@@ -139,7 +139,7 @@ def build_manifest(
         SourceFile(
             filename=filename,
             size_bytes=(source_dir / filename).stat().st_size,
-            sha256=_calculate_sha256(source_dir / filename),
+            sha256=calculate_sha256(source_dir / filename),
         )
         for filename in sorted_filenames
     )

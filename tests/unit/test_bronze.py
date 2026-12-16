@@ -1,0 +1,432 @@
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from ecommerce_platform.ingestion.bronze import (
+    FILE_STATUS_FAILED,
+    FILE_STATUS_SKIPPED,
+    FILE_STATUS_UPLOADED,
+    RUN_STATUS_FAILED,
+    RUN_STATUS_PARTIAL,
+    RUN_STATUS_SUCCESS,
+    BronzeIngestionService,
+    SnapshotConflictError,
+)
+from ecommerce_platform.ingestion.manifest import build_manifest
+from ecommerce_platform.storage.s3_client import S3StorageClient, S3StorageError
+
+BUCKET = "olist-ecommerce-bronze"
+EXPECTED_FILES: tuple[str, ...] = ("customers.csv", "orders.csv")
+
+
+def _create_dataset(base_dir: Path, orders_content: str = "id,total\n1,50.0\n") -> None:
+    (base_dir / "customers.csv").write_text("id,city\n10,SP\n", encoding="utf-8")
+    (base_dir / "orders.csv").write_text(orders_content, encoding="utf-8")
+
+
+def _make_in_memory_storage() -> tuple[MagicMock, dict[str, dict[str, Any]]]:
+    """Create a MagicMock(spec=S3StorageClient) backed by an in-memory object store."""
+    store: dict[str, dict[str, Any]] = {}
+    mock_storage = MagicMock(spec=S3StorageClient)
+
+    def fake_object_exists(bucket: str, object_key: str) -> bool:
+        return object_key in store
+
+    def fake_upload_file(
+        local_path: str | Path,
+        bucket: str,
+        object_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        raw_bytes = Path(local_path).read_bytes()
+        store[object_key] = {
+            "body": raw_bytes,
+            "ContentLength": len(raw_bytes),
+            "Metadata": dict(metadata or {}),
+            "ETag": '"fake-etag"',
+        }
+
+    def fake_download_file(
+        bucket: str,
+        object_key: str,
+        local_path: str | Path,
+    ) -> None:
+        target = Path(local_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(store[object_key]["body"])
+
+    def fake_get_object_metadata(bucket: str, object_key: str) -> dict[str, Any]:
+        obj = store[object_key]
+        return {
+            "ContentLength": obj["ContentLength"],
+            "Metadata": dict(obj["Metadata"]),
+            "ETag": obj["ETag"],
+        }
+
+    def fake_delete_object(bucket: str, object_key: str) -> None:
+        store.pop(object_key, None)
+
+    mock_storage.object_exists.side_effect = fake_object_exists
+    mock_storage.upload_file.side_effect = fake_upload_file
+    mock_storage.download_file.side_effect = fake_download_file
+    mock_storage.get_object_metadata.side_effect = fake_get_object_metadata
+    mock_storage.delete_object.side_effect = fake_delete_object
+    return mock_storage, store
+
+
+def test_first_ingestion_uploads_all_files_and_publishes_manifests(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_SUCCESS
+    assert len(result.files) == 2
+    assert all(f.status == FILE_STATUS_UPLOADED for f in result.files)
+    assert all(f.error is None for f in result.files)
+
+    manifest_key = f"olist/snapshots/{result.snapshot_id}/manifest.json"
+    run_key = f"olist/ingestion_runs/{result.run_id}.json"
+    assert manifest_key in store
+    assert run_key in store
+
+    for file_result in result.files:
+        stored = store[file_result.object_key]
+        assert stored["Metadata"]["sha256"] == file_result.sha256
+        assert stored["Metadata"]["snapshot-id"] == result.snapshot_id
+
+    run_payload = json.loads(store[run_key]["body"].decode("utf-8"))
+    assert run_payload["run_id"] == result.run_id
+    assert run_payload["snapshot_id"] == result.snapshot_id
+    assert run_payload["status"] == RUN_STATUS_SUCCESS
+
+
+def test_repeated_ingestion_skips_already_verified_files(tmp_path: Path) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    first = service.ingest(tmp_path, EXPECTED_FILES)
+    storage.upload_file.reset_mock()
+
+    second = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert second.snapshot_id == first.snapshot_id
+    assert second.status == RUN_STATUS_SUCCESS
+    assert all(f.status == FILE_STATUS_SKIPPED for f in second.files)
+
+    uploaded_keys = [
+        call.kwargs["object_key"] for call in storage.upload_file.call_args_list
+    ]
+    assert uploaded_keys == [f"olist/ingestion_runs/{second.run_id}.json"]
+    assert f"olist/snapshots/{second.snapshot_id}/manifest.json" in store
+
+
+def test_different_dataset_version_creates_new_snapshot(tmp_path: Path) -> None:
+    dir_v1 = tmp_path / "v1"
+    dir_v2 = tmp_path / "v2"
+    dir_v1.mkdir()
+    dir_v2.mkdir()
+    _create_dataset(dir_v1, orders_content="id,total\n1,50.0\n")
+    _create_dataset(dir_v2, orders_content="id,total\n1,99.0\n")
+
+    storage, store = _make_in_memory_storage()
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    res_v1 = service.ingest(dir_v1, EXPECTED_FILES)
+    res_v2 = service.ingest(dir_v2, EXPECTED_FILES)
+
+    assert res_v1.snapshot_id != res_v2.snapshot_id
+    assert f"olist/snapshots/{res_v1.snapshot_id}/manifest.json" in store
+    assert f"olist/snapshots/{res_v2.snapshot_id}/manifest.json" in store
+
+
+def test_existing_object_with_wrong_metadata_checksum_raises_conflict(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    manifest = build_manifest(tmp_path, EXPECTED_FILES)
+    storage, store = _make_in_memory_storage()
+
+    target_file = manifest.files[0]
+    target_key = f"olist/snapshots/{manifest.snapshot_id}/data/{target_file.filename}"
+    raw_bytes = (tmp_path / target_file.filename).read_bytes()
+    store[target_key] = {
+        "body": raw_bytes,
+        "ContentLength": len(raw_bytes),
+        "Metadata": {"sha256": "0" * 64, "snapshot-id": manifest.snapshot_id},
+        "ETag": '"fake"',
+    }
+
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    with pytest.raises(SnapshotConflictError, match="metadata checksum mismatch"):
+        service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert f"olist/snapshots/{manifest.snapshot_id}/manifest.json" not in store
+
+
+def test_existing_object_with_wrong_content_checksum_raises_conflict(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    manifest = build_manifest(tmp_path, EXPECTED_FILES)
+    storage, store = _make_in_memory_storage()
+
+    target_file = manifest.files[0]
+    target_key = f"olist/snapshots/{manifest.snapshot_id}/data/{target_file.filename}"
+    corrupted_bytes = b"X" * target_file.size_bytes
+    store[target_key] = {
+        "body": corrupted_bytes,
+        "ContentLength": target_file.size_bytes,
+        "Metadata": {
+            "sha256": target_file.sha256,
+            "snapshot-id": manifest.snapshot_id,
+        },
+        "ETag": '"fake"',
+    }
+
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    with pytest.raises(SnapshotConflictError, match="content checksum mismatch"):
+        service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert store[target_key]["body"] == corrupted_bytes
+    assert f"olist/snapshots/{manifest.snapshot_id}/manifest.json" not in store
+
+
+def test_existing_object_with_wrong_size_raises_conflict(tmp_path: Path) -> None:
+    _create_dataset(tmp_path)
+    manifest = build_manifest(tmp_path, EXPECTED_FILES)
+    storage, store = _make_in_memory_storage()
+
+    target_file = manifest.files[0]
+    target_key = f"olist/snapshots/{manifest.snapshot_id}/data/{target_file.filename}"
+    store[target_key] = {
+        "body": b"short",
+        "ContentLength": 5,
+        "Metadata": {
+            "sha256": target_file.sha256,
+            "snapshot-id": manifest.snapshot_id,
+        },
+        "ETag": '"fake"',
+    }
+
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    with pytest.raises(SnapshotConflictError, match="size mismatch"):
+        service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert f"olist/snapshots/{manifest.snapshot_id}/manifest.json" not in store
+
+
+def test_upload_failure_records_error_and_skips_snapshot_manifest(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    original_upload = storage.upload_file.side_effect
+
+    def flaky_upload(
+        local_path: str | Path,
+        bucket: str,
+        object_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        if object_key.endswith("orders.csv"):
+            raise S3StorageError("Simulated network failure")
+        original_upload(local_path, bucket, object_key, metadata)
+
+    storage.upload_file.side_effect = flaky_upload
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    statuses = {f.filename: f.status for f in result.files}
+    assert statuses == {
+        "customers.csv": FILE_STATUS_UPLOADED,
+        "orders.csv": FILE_STATUS_FAILED,
+    }
+    failed_file = next(f for f in result.files if f.filename == "orders.csv")
+    assert failed_file.error is not None
+    assert "Simulated network failure" in failed_file.error
+
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/ingestion_runs/{result.run_id}.json" in store
+
+
+def test_integrity_verification_failure_prevents_snapshot_publication(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+
+    def corrup_download(
+        bucket: str,
+        object_key: str,
+        local_path: str | Path,
+    ) -> None:
+        target = Path(local_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"corrupted-during-transfer")
+
+    storage.download_file.side_effect = corrup_download
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_FAILED
+    assert all(f.status == FILE_STATUS_FAILED for f in result.files)
+    assert all(
+        f.error is not None and "integrity verification" in f.error
+        for f in result.files
+    )
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/ingestion_runs/{result.run_id}.json" in store
+
+
+def test_every_execution_generates_unique_run_id(tmp_path: Path) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    run_1 = service.ingest(tmp_path, EXPECTED_FILES)
+    run_2 = service.ingest(tmp_path, EXPECTED_FILES)
+    run_3 = service.ingest(tmp_path, EXPECTED_FILES)
+
+    run_ids = {run_1.run_id, run_2.run_id, run_3.run_id}
+    assert len(run_ids) == 3
+    assert run_1.snapshot_id == run_2.snapshot_id == run_3.snapshot_id
+
+    for run_id in run_ids:
+        assert f"olist/ingestion_runs/{run_id}.json" in store
+
+
+def test_integrity_failure_deletes_corrupted_object_and_allows_retry(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    real_download = storage.download_file.side_effect
+
+    def corrupt_download(
+        bucket: str,
+        object_key: str,
+        local_path: str | Path,
+    ) -> None:
+        target = Path(local_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"corrupted-bytes")
+
+    storage.download_file.side_effect = corrupt_download
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    first = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert first.status == RUN_STATUS_FAILED
+    for file_result in first.files:
+        assert file_result.object_key not in store
+
+    storage.download_file.side_effect = real_download
+    second = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert second.status == RUN_STATUS_SUCCESS
+    assert all(f.status == FILE_STATUS_UPLOADED for f in second.files)
+    assert f"olist/snapshots/{second.snapshot_id}/manifest.json" in store
+
+
+def test_existing_object_with_wrong_snapshot_id_raises_conflict(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    manifest = build_manifest(tmp_path, EXPECTED_FILES)
+    storage, store = _make_in_memory_storage()
+
+    target_file = manifest.files[0]
+    target_key = f"olist/snapshots/{manifest.snapshot_id}/data/{target_file.filename}"
+    raw_bytes = (tmp_path / target_file.filename).read_bytes()
+    store[target_key] = {
+        "body": raw_bytes,
+        "ContentLength": len(raw_bytes),
+        "Metadata": {
+            "sha256": target_file.sha256,
+            "snapshot-id": "wrong-snapshot-id",
+        },
+        "ETag": '"fake"',
+    }
+
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    with pytest.raises(SnapshotConflictError, match="incorrect snapshot ID"):
+        service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert f"olist/snapshots/{manifest.snapshot_id}/manifest.json" not in store
+
+
+def test_existing_tampered_snapshot_manifest_raises_conflict(tmp_path: Path) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    first = service.ingest(tmp_path, EXPECTED_FILES)
+    manifest_key = f"olist/snapshots/{first.snapshot_id}/manifest.json"
+
+    tampered = b'{"tampered": true}'
+    store[manifest_key]["body"] = tampered
+    store[manifest_key]["ContentLength"] = len(tampered)
+
+    with pytest.raises(SnapshotConflictError, match="snapshot manifest"):
+        service.ingest(tmp_path, EXPECTED_FILES)
+
+    run_keys = sorted(
+        key for key in store if key.startswith("olist/ingestion_runs/")
+    )
+    assert len(run_keys) == 2
+    statuses = [
+        json.loads(store[key]["body"].decode("utf-8"))["status"]
+        for key in run_keys
+    ]
+    assert RUN_STATUS_FAILED in statuses
+
+
+def test_conflict_on_one_file_still_records_all_files_in_run_manifest(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    manifest = build_manifest(tmp_path, EXPECTED_FILES)
+    storage, store = _make_in_memory_storage()
+
+    target_file = manifest.files[0]
+    target_key = f"olist/snapshots/{manifest.snapshot_id}/data/{target_file.filename}"
+    store[target_key] = {
+        "body": b"short",
+        "ContentLength": 5,
+        "Metadata": {
+            "sha256": target_file.sha256,
+            "snapshot-id": manifest.snapshot_id,
+        },
+        "ETag": '"fake"'
+    }
+
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    with pytest.raises(SnapshotConflictError, match="size mismatch"):
+        service.ingest(tmp_path, EXPECTED_FILES)
+
+    run_keys = [key for key in store if key.startswith("olist/ingestion_runs/")]
+    assert len(run_keys) == 1
+    run_payload = json.loads(store[run_keys[0]]["body"].decode("utf-8"))
+
+    assert run_payload["status"] == RUN_STATUS_PARTIAL
+    recorded = {item["filename"]: item["status"] for item in run_payload["files"]}
+    assert recorded == {
+        "customers.csv": FILE_STATUS_FAILED,
+        "orders.csv": FILE_STATUS_UPLOADED
+    }

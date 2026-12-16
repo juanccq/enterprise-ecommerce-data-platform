@@ -255,3 +255,38 @@ class S3StorageClient:
             raise S3StorageError(
                 f"BotoCore error checking existence of 's3://{bucket}/{object_key}'"
             ) from exc
+
+
+    def delete_object(
+        self,
+        bucket: str,
+        object_key: str,
+    ) -> None:
+        """Delete an object from S3."""
+        try:
+            self._client.delete_object(
+                Bucket=bucket,
+                Key=object_key,
+            )
+            logger.info("Deleted 's3://%s/%s'", bucket, object_key)
+        except ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code", "Unknown")
+            logger.error(
+                "ClientError deleting 's3://%s/%s' (code=%s)",
+                bucket,
+                object_key,
+                error_code,
+            )
+            raise S3StorageError(
+                f"Failed to delete 's3://{bucket}/{object_key}' (code={error_code})"
+            ) from exc
+        except BotoCoreError as exc:
+            logger.error(
+                "BotoCore error deleting 's3://%s/%s': %s",
+                bucket,
+                object_key,
+                exc,
+            )
+            raise S3StorageError(
+                f"BotoCore error deleting 's3://{bucket}/{object_key}'"
+            ) from exc
