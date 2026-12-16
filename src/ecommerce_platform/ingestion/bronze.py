@@ -57,6 +57,7 @@ class IngestionResult:
     files: tuple[FileIngestionResult, ...]
     started_at: str
     completed_at: str
+    error: str | None = None
 
 
 class BronzeIngestionService:
@@ -161,6 +162,9 @@ class BronzeIngestionService:
             results=results_tuple,
             expected_count=manifest.file_count,
         )
+        run_error: str | None = (
+            str(conflict_error) if conflict_error is not None else None
+        )
 
         if execution_status == RUN_STATUS_SUCCESS:
             try:
@@ -172,7 +176,16 @@ class BronzeIngestionService:
                     exc,
                 )
                 execution_status = RUN_STATUS_FAILED
+                run_error = str(exc)
                 conflict_error = exc
+            except S3StorageError as exc:
+                logger.error(
+                    "Failed to publish snapshot manifest for snapshot_id=%s: %s",
+                    manifest.snapshot_id,
+                    exc,
+                )
+                execution_status = RUN_STATUS_FAILED
+                run_error = str(exc)
 
         completed_at = datetime.now(UTC).isoformat()
         ingestion_result = IngestionResult(
@@ -182,6 +195,7 @@ class BronzeIngestionService:
             files=results_tuple,
             started_at=started_at,
             completed_at=completed_at,
+            error=run_error,
         )
 
         self._publish_run_manifest(ingestion_result)
@@ -229,6 +243,7 @@ class BronzeIngestionService:
             self._verify_uploaded_object(
                 object_key=object_key,
                 source_file=source_file,
+                snapshot_id=snapshot_id,
             )
         except IntegrityVerificationError:
             try:
@@ -254,45 +269,68 @@ class BronzeIngestionService:
         snapshot_id: str,
     ) -> None:
         """Verify metadata and actual bytes of an existing object; raise on mismatch"""
+        self._verify_stored_object(
+            object_key=object_key,
+            source_file=source_file,
+            snapshot_id=snapshot_id,
+            error_cls=SnapshotConflictError,
+            context="Existing object",
+        )
+
+    def _verify_uploaded_object(
+        self,
+        object_key: str,
+        source_file: SourceFile,
+        snapshot_id: str,
+    ) -> None:
+        """Verify metadata and actual bytes of a newly uploaded object."""
+        self._verify_stored_object(
+            object_key=object_key,
+            source_file=source_file,
+            snapshot_id=snapshot_id,
+            error_cls=IntegrityVerificationError,
+            context="Uploaded object",
+        )
+
+    def _verify_stored_object(
+        self,
+        object_key: str,
+        source_file: SourceFile,
+        snapshot_id: str,
+        error_cls: type[BronzeIngestionError],
+        context: str,
+    ) -> None:
+        """Validate S3 object size, user metadata, and downloaded SHA-256 digest."""
         head = self._storage.get_object_metadata(self._bucket, object_key)
 
         actual_size = head.get("ContentLength")
         if actual_size != source_file.size_bytes:
-            raise SnapshotConflictError(
-                f"Existing object 's3://{self._bucket}/{object_key}' size mismatch: "
+            raise error_cls(
+                f"{context} 's3://{self._bucket}/{object_key}' size mismatch: "
                 f"expected {source_file.size_bytes} bytes, found {actual_size}."
             )
 
         user_metadata = head.get("Metadata") or {}
         stored_sha256 = user_metadata.get("sha256")
         if stored_sha256 != source_file.sha256:
-            raise SnapshotConflictError(
-                f"Existing object 's3://{self._bucket}/{object_key}' metadata checksum "
+            raise error_cls(
+                f"{context} 's3://{self._bucket}/{object_key}' metadata checksum "
                 f"mismatch: expected '{source_file.sha256}', found '{stored_sha256}'"
             )
 
         stored_snapshot_id = user_metadata.get("snapshot-id")
         if stored_snapshot_id != snapshot_id:
-            raise SnapshotConflictError(
-                f"Existing object 's3://{self._bucket}/{object_key}' has an incorrect "
+            raise error_cls(
+                f"{context} 's3://{self._bucket}/{object_key}' has an incorrect "
                 f"snapshot ID: expected '{snapshot_id}', found '{stored_snapshot_id}'."
             )
 
         actual_sha256 = self._download_and_hash(object_key, source_file.filename)
         if actual_sha256 != source_file.sha256:
-            raise SnapshotConflictError(
-                f"Existing object 's3://{self._bucket}/{object_key}' content checksum "
-                f"mismatch: expected '{source_file.sha256}' found '{actual_sha256}'"
-            )
-
-    def _verify_uploaded_object(self, object_key: str, source_file: SourceFile) -> None:
-        """Download a newly uploaded object and verify its SHA-256 digest."""
-        actual_sha256 = self._download_and_hash(object_key, source_file.filename)
-        if actual_sha256 != source_file.sha256:
-            raise IntegrityVerificationError(
-                f"Uploaded object 's3://{self._bucket}/{object_key}' failed "
-                f"integrity verification: expected '{source_file.sha256}', "
-                f"got '{actual_sha256}'"
+            raise error_cls(
+                f"{context} 's3://{self._bucket}/{object_key}' failed integrity "
+                f"verification (content checksum mismatch): "
+                f"expected '{source_file.sha256}' found '{actual_sha256}'"
             )
 
     def _download_and_hash(self, object_key: str, filename: str) -> str:
@@ -376,7 +414,7 @@ class BronzeIngestionService:
             raise SnapshotConflictError(
                 f"Existing snapshot manifest 's3://{self._bucket}/{manifest_key}' "
                 f"metadata checksum mismatch: expected '{expected_sha256}', "
-                f"found '{actual_size}'."
+                f"found '{stored_sha256}'."
             )
 
         actual_sha256 = self._download_and_hash(manifest_key, "manifest.json")
@@ -397,18 +435,28 @@ class BronzeIngestionService:
             "status": result.status,
             "started_at": result.started_at,
             "completed_at": result.completed_at,
+            "error": result.error,
             "files": [asdict(item) for item in result.files],
         }
         json_text = json.dumps(payload, indent=2, sort_keys=True)
-        self._upload_json_text(
-            json_text=json_text,
-            object_key=run_key,
-            filename=f"{result.run_id}.json",
-            metadata={
-                "run-id": result.run_id,
-                "snapshot-id": result.snapshot_id,
-            },
-        )
+        try:
+            self._upload_json_text(
+                json_text=json_text,
+                object_key=run_key,
+                filename=f"{result.run_id}.json",
+                metadata={
+                    "run-id": result.run_id,
+                    "snapshot-id": result.snapshot_id,
+                },
+            )
+        except S3StorageError:
+            logger.error(
+                "Failed to persist run manifest for run_id=%s at 's3://%s/%s'",
+                result.run_id,
+                self._bucket,
+                run_key,
+            )
+            raise
 
     def _upload_json_text(
         self,

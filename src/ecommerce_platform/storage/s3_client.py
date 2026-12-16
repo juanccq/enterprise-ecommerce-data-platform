@@ -256,7 +256,6 @@ class S3StorageClient:
                 f"BotoCore error checking existence of 's3://{bucket}/{object_key}'"
             ) from exc
 
-
     def delete_object(
         self,
         bucket: str,

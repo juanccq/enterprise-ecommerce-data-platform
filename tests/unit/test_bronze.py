@@ -378,20 +378,18 @@ def test_existing_tampered_snapshot_manifest_raises_conflict(tmp_path: Path) -> 
     first = service.ingest(tmp_path, EXPECTED_FILES)
     manifest_key = f"olist/snapshots/{first.snapshot_id}/manifest.json"
 
-    tampered = b'{"tampered": true}'
+    original = store[manifest_key]["body"]
+    tampered = b"X" + original[1:]
+    assert len(tampered) == len(original)
     store[manifest_key]["body"] = tampered
-    store[manifest_key]["ContentLength"] = len(tampered)
 
-    with pytest.raises(SnapshotConflictError, match="snapshot manifest"):
+    with pytest.raises(SnapshotConflictError, match="content mismatch"):
         service.ingest(tmp_path, EXPECTED_FILES)
 
-    run_keys = sorted(
-        key for key in store if key.startswith("olist/ingestion_runs/")
-    )
+    run_keys = sorted(key for key in store if key.startswith("olist/ingestion_runs/"))
     assert len(run_keys) == 2
     statuses = [
-        json.loads(store[key]["body"].decode("utf-8"))["status"]
-        for key in run_keys
+        json.loads(store[key]["body"].decode("utf-8"))["status"] for key in run_keys
     ]
     assert RUN_STATUS_FAILED in statuses
 
@@ -412,7 +410,7 @@ def test_conflict_on_one_file_still_records_all_files_in_run_manifest(
             "sha256": target_file.sha256,
             "snapshot-id": manifest.snapshot_id,
         },
-        "ETag": '"fake"'
+        "ETag": '"fake"',
     }
 
     service = BronzeIngestionService(storage=storage, bucket=BUCKET)
@@ -428,5 +426,122 @@ def test_conflict_on_one_file_still_records_all_files_in_run_manifest(
     recorded = {item["filename"]: item["status"] for item in run_payload["files"]}
     assert recorded == {
         "customers.csv": FILE_STATUS_FAILED,
-        "orders.csv": FILE_STATUS_UPLOADED
+        "orders.csv": FILE_STATUS_UPLOADED,
     }
+
+
+@pytest.mark.parametrize(
+    ("corrupt_field", "expected_error_fragment"),
+    [
+        ("size", "size mismatch"),
+        ("sha256", "metadata checksum mismatch"),
+        ("snapshot_id", "incorrect snapshot ID"),
+    ],
+)
+def test_uploaded_object_metadata_mismatch_triggers_integrity_failure_and_cleanup(
+    tmp_path: Path,
+    corrupt_field: str,
+    expected_error_fragment: str,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    real_upload = storage.upload_file.side_effect
+
+    def upload_with_bad_metadata(
+        local_path: str | Path,
+        bucket: str,
+        object_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        real_upload(local_path, bucket, object_key, metadata)
+        if object_key.endswith("orders.csv"):
+            if corrupt_field == "size":
+                store[object_key]["ContentLength"] = 1
+            elif corrupt_field == "sha256":
+                store[object_key]["Metadata"]["sha256"] = "0" * 64
+            elif corrupt_field == "snapshot_id":
+                store[object_key]["Metadata"]["snapshot-id"] = "wrong-snapshot-id"
+
+    storage.upload_file.side_effect = upload_with_bad_metadata
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    orders_result = next(f for f in result.files if f.filename == "orders.csv")
+    assert orders_result.status == FILE_STATUS_FAILED
+    assert orders_result.error is not None
+    assert expected_error_fragment in orders_result.error
+
+    assert orders_result.object_key not in store
+    storage.delete_object.assert_called_once_with(
+        bucket=BUCKET,
+        object_key=orders_result.object_key,
+    )
+    assert f"olist/shapshots/{result.snapshot_id}/manifest.json" not in store
+
+
+def test_snapshot_manifest_upload_failure_records_failed_run_audit(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    real_upload = storage.upload_file.side_effect
+
+    def fail_on_snapshot_manifest(
+        local_path: str | Path,
+        bucket: str,
+        object_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        if object_key.endswith("/manifest.json"):
+            raise S3StorageError("Simulated manifest upload outage")
+        real_upload(local_path, bucket, object_key, metadata)
+
+    storage.upload_file.side_effect = fail_on_snapshot_manifest
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_FAILED
+    assert result.error is not None
+    assert "Simulated manifest upload outage" in result.error
+    assert all(f.status == FILE_STATUS_UPLOADED for f in result.files)
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+
+    run_key = f"olist/ingestion_runs/{result.run_id}.json"
+    assert run_key in store
+    run_payload = json.loads(store[run_key]["body"].decode("utf-8"))
+    assert run_payload["status"] == RUN_STATUS_FAILED
+    assert "Simulated manifest upload outage" in run_payload["error"]
+
+
+def test_cleanup_failure_preserves_original_integrity_error(tmp_path: Path) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+
+    def corrupt_download(
+        bucket: str,
+        object_key: str,
+        local_path: str | Path,
+    ) -> None:
+        target = Path(local_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"corrupted-bytes")
+
+    storage.download_file.side_effect = corrupt_download
+    storage.delete_object.side_effect = S3StorageError("Cleanup delete timed out")
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_FAILED
+    assert storage.delete_object.call_count == len(EXPECTED_FILES)
+    for file_result in result.files:
+        assert file_result.status == FILE_STATUS_FAILED
+        assert file_result.error is not None
+        assert "failed integrity verification" in file_result.error
+        assert "Cleanup delete timed out" not in file_result.error
+
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/ingestion_runs/{result.run_id}.json" in store
