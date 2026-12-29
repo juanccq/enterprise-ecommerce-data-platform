@@ -200,9 +200,6 @@ class BronzeIngestionService:
 
         self._publish_run_manifest(ingestion_result)
 
-        if conflict_error is not None:
-            raise conflict_error
-
         logger.info(
             "Completed Bronze ingestion run_id=%s snapshot_id=%s status=%s",
             run_id,

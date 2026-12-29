@@ -13,7 +13,6 @@ from ecommerce_platform.ingestion.bronze import (
     RUN_STATUS_PARTIAL,
     RUN_STATUS_SUCCESS,
     BronzeIngestionService,
-    SnapshotConflictError,
 )
 from ecommerce_platform.ingestion.manifest import build_manifest
 from ecommerce_platform.storage.s3_client import S3StorageClient, S3StorageError
@@ -147,7 +146,7 @@ def test_different_dataset_version_creates_new_snapshot(tmp_path: Path) -> None:
     assert f"olist/snapshots/{res_v2.snapshot_id}/manifest.json" in store
 
 
-def test_existing_object_with_wrong_metadata_checksum_raises_conflict(
+def test_existing_object_with_wrong_metadata_checksum_returns_conflict_result(
     tmp_path: Path,
 ) -> None:
     _create_dataset(tmp_path)
@@ -166,13 +165,23 @@ def test_existing_object_with_wrong_metadata_checksum_raises_conflict(
 
     service = BronzeIngestionService(storage=storage, bucket=BUCKET)
 
-    with pytest.raises(SnapshotConflictError, match="metadata checksum mismatch"):
-        service.ingest(tmp_path, EXPECTED_FILES)
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    assert result.error is not None
+    assert "metadata checksum mismatch" in result.error
+
+    failed_file = next(f for f in result.files if f.status == FILE_STATUS_FAILED)
+    assert failed_file.error is not None
+    assert "metadata checksum mismatch" in failed_file.error
+
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/ingestion_runs/{result.run_id}.json" in store
 
     assert f"olist/snapshots/{manifest.snapshot_id}/manifest.json" not in store
 
 
-def test_existing_object_with_wrong_content_checksum_raises_conflict(
+def test_existing_object_with_wrong_content_checksum_returns_conflict_result(
     tmp_path: Path,
 ) -> None:
     _create_dataset(tmp_path)
@@ -194,14 +203,26 @@ def test_existing_object_with_wrong_content_checksum_raises_conflict(
 
     service = BronzeIngestionService(storage=storage, bucket=BUCKET)
 
-    with pytest.raises(SnapshotConflictError, match="content checksum mismatch"):
-        service.ingest(tmp_path, EXPECTED_FILES)
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    assert result.error is not None
+    assert "content checksum mismatch" in result.error
+
+    failed_file = next(f for f in result.files if f.status == FILE_STATUS_FAILED)
+    assert failed_file.error is not None
+    assert "content checksum mismatch" in failed_file.error
+
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/ingestion_runs/{result.run_id}.json" in store
 
     assert store[target_key]["body"] == corrupted_bytes
     assert f"olist/snapshots/{manifest.snapshot_id}/manifest.json" not in store
 
 
-def test_existing_object_with_wrong_size_raises_conflict(tmp_path: Path) -> None:
+def test_existing_object_with_wrong_size_returns_conflict_result(
+    tmp_path: Path,
+) -> None:
     _create_dataset(tmp_path)
     manifest = build_manifest(tmp_path, EXPECTED_FILES)
     storage, store = _make_in_memory_storage()
@@ -220,8 +241,18 @@ def test_existing_object_with_wrong_size_raises_conflict(tmp_path: Path) -> None
 
     service = BronzeIngestionService(storage=storage, bucket=BUCKET)
 
-    with pytest.raises(SnapshotConflictError, match="size mismatch"):
-        service.ingest(tmp_path, EXPECTED_FILES)
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    assert result.error is not None
+    assert "size mismatch" in result.error
+
+    failed_file = next(f for f in result.files if f.status == FILE_STATUS_FAILED)
+    assert failed_file.error is not None
+    assert "size mismatch" in failed_file.error
+
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/ingestion_runs/{result.run_id}.json" in store
 
     assert f"olist/snapshots/{manifest.snapshot_id}/manifest.json" not in store
 
@@ -342,7 +373,7 @@ def test_integrity_failure_deletes_corrupted_object_and_allows_retry(
     assert f"olist/snapshots/{second.snapshot_id}/manifest.json" in store
 
 
-def test_existing_object_with_wrong_snapshot_id_raises_conflict(
+def test_existing_object_with_wrong_snapshot_id_returns_conflict_result(
     tmp_path: Path,
 ) -> None:
     _create_dataset(tmp_path)
@@ -364,13 +395,25 @@ def test_existing_object_with_wrong_snapshot_id_raises_conflict(
 
     service = BronzeIngestionService(storage=storage, bucket=BUCKET)
 
-    with pytest.raises(SnapshotConflictError, match="incorrect snapshot ID"):
-        service.ingest(tmp_path, EXPECTED_FILES)
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    assert result.error is not None
+    assert "incorrect snapshot ID" in result.error
+
+    failed_file = next(f for f in result.files if f.status == FILE_STATUS_FAILED)
+    assert failed_file.error is not None
+    assert "incorrect snapshot ID" in failed_file.error
+
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/ingestion_runs/{result.run_id}.json" in store
 
     assert f"olist/snapshots/{manifest.snapshot_id}/manifest.json" not in store
 
 
-def test_existing_tampered_snapshot_manifest_raises_conflict(tmp_path: Path) -> None:
+def test_existing_tampered_snapshot_manifest_returns_conflict_result(
+    tmp_path: Path,
+) -> None:
     _create_dataset(tmp_path)
     storage, store = _make_in_memory_storage()
     service = BronzeIngestionService(storage=storage, bucket=BUCKET)
@@ -383,15 +426,21 @@ def test_existing_tampered_snapshot_manifest_raises_conflict(tmp_path: Path) -> 
     assert len(tampered) == len(original)
     store[manifest_key]["body"] = tampered
 
-    with pytest.raises(SnapshotConflictError, match="content mismatch"):
-        service.ingest(tmp_path, EXPECTED_FILES)
+    second = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert second.status == RUN_STATUS_FAILED
+    assert second.error is not None
+    assert "content mismatch" in second.error
+    assert store[manifest_key]["body"] == tampered
 
     run_keys = sorted(key for key in store if key.startswith("olist/ingestion_runs/"))
     assert len(run_keys) == 2
-    statuses = [
-        json.loads(store[key]["body"].decode("utf-8"))["status"] for key in run_keys
-    ]
-    assert RUN_STATUS_FAILED in statuses
+
+    second_run_key = f"olist/ingestion_runs/{second.run_id}.json"
+    assert second_run_key in store
+    second_run_payload = json.loads(store[second_run_key]["body"].decode("utf-8"))
+    assert second_run_payload["status"] == RUN_STATUS_FAILED
+    assert "content mismatch" in second_run_payload["error"]
 
 
 def test_conflict_on_one_file_still_records_all_files_in_run_manifest(
@@ -415,8 +464,16 @@ def test_conflict_on_one_file_still_records_all_files_in_run_manifest(
 
     service = BronzeIngestionService(storage=storage, bucket=BUCKET)
 
-    with pytest.raises(SnapshotConflictError, match="size mismatch"):
-        service.ingest(tmp_path, EXPECTED_FILES)
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    assert result.error is not None
+
+    failed_file = next(f for f in result.files if f.status == FILE_STATUS_FAILED)
+    assert failed_file.error is not None
+
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/ingestion_runs/{result.run_id}.json" in store
 
     run_keys = [key for key in store if key.startswith("olist/ingestion_runs/")]
     assert len(run_keys) == 1

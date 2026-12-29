@@ -1,9 +1,9 @@
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
-from uuid import uuid4
 from urllib.parse import urlparse
-import os
+from uuid import uuid4
 
 import pytest
 
@@ -15,7 +15,6 @@ from ecommerce_platform.ingestion.bronze import (
     RUN_STATUS_PARTIAL,
     RUN_STATUS_SUCCESS,
     BronzeIngestionService,
-    SnapshotConflictError,
 )
 from ecommerce_platform.ingestion.manifest import build_manifest, calculate_sha256
 from ecommerce_platform.storage.s3_client import S3StorageClient
@@ -57,16 +56,12 @@ def s3_config() -> S3Config:
 
     if not endpoint_url:
         pytest.skip(
-            "S3_ENDPOINT_URL is not set; "
-            "skipping LocalStack integration tests."
+            "S3_ENDPOINT_URL is not set; skipping LocalStack integration tests."
         )
 
     parsed = urlparse(endpoint_url)
 
-    if (
-        parsed.scheme not in {"http", "https"}
-        or parsed.hostname not in LOCAL_HOSTS
-    ):
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in LOCAL_HOSTS:
         pytest.fail(
             "Refusing to execute integration tests against "
             f"a non-local endpoint: {endpoint_url!r}"
@@ -244,7 +239,7 @@ def test_modified_dataset_creates_new_snapshot(
     assert v1_orders_download.read_bytes() == (v1_dir / "orders.csv").read_bytes()
 
 
-def test_corrupted_existing_object_raises_conflict(
+def test_corrupted_existing_object_records_conflict(
     s3_config: S3Config,
     storage: S3StorageClient,
     test_source: str,
@@ -280,8 +275,11 @@ def test_corrupted_existing_object_raises_conflict(
         source=test_source,
     )
 
-    with pytest.raises(SnapshotConflictError, match="content checksum mismatch"):
-        service.ingest(source_dir, EXPECTED_FILES)
+    result = service.ingest(source_dir, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    assert result.error is not None
+    assert "content checksum mismatch" in result.error
 
     verify_download = tmp_path / "verify_not_overwritten.csv"
     storage.download_file(
@@ -296,19 +294,15 @@ def test_corrupted_existing_object_raises_conflict(
         f"{test_source}/snapshots/{manifest.snapshot_id}/manifest.json",
     )
 
-    run_keys = storage.list_objects(
-        s3_config.bucket_bronze,
-        prefix=f"{test_source}/ingestion_runs/",
-    )
-    assert len(run_keys) == 1
-
+    run_manifest_key = f"{test_source}/ingestion_runs/{result.run_id}.json"
     run_manifest_path = tmp_path / "conflict_run.json"
     storage.download_file(
         bucket=s3_config.bucket_bronze,
-        object_key=run_keys[0],
+        object_key=run_manifest_key,
         local_path=run_manifest_path,
     )
     run_payload = json.loads(run_manifest_path.read_text(encoding="utf-8"))
+    assert run_payload["run_id"] == result.run_id
     assert run_payload["status"] == RUN_STATUS_PARTIAL
     assert run_payload["error"] is not None
     assert "content checksum mismatch" in run_payload["error"]
