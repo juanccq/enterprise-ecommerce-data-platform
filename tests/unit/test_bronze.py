@@ -13,6 +13,7 @@ from ecommerce_platform.ingestion.bronze import (
     RUN_STATUS_PARTIAL,
     RUN_STATUS_SUCCESS,
     BronzeIngestionService,
+    RunManifestPublicationError,
 )
 from ecommerce_platform.ingestion.manifest import build_manifest
 from ecommerce_platform.storage.s3_client import S3StorageClient, S3StorageError
@@ -535,10 +536,10 @@ def test_uploaded_object_metadata_mismatch_triggers_integrity_failure_and_cleanu
         bucket=BUCKET,
         object_key=orders_result.object_key,
     )
-    assert f"olist/shapshots/{result.snapshot_id}/manifest.json" not in store
+    assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
 
 
-def test_snapshot_manifest_upload_failure_records_failed_run_audit(
+def test_snapshot_manifest_upload_failure_records_failed_run_manifest(
     tmp_path: Path,
 ) -> None:
     _create_dataset(tmp_path)
@@ -602,3 +603,103 @@ def test_cleanup_failure_preserves_original_integrity_error(tmp_path: Path) -> N
 
     assert f"olist/snapshots/{result.snapshot_id}/manifest.json" not in store
     assert f"olist/ingestion_runs/{result.run_id}.json" in store
+
+
+def test_single_file_upload_failure_populates_run_error_summary(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    real_upload = storage.upload_file.side_effect
+
+    def fail_orders_upload(
+        local_path: str | Path,
+        bucket: str,
+        object_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        if object_key.endswith("orders.csv"):
+            raise S3StorageError("Simulated network failure")
+        real_upload(local_path, bucket, object_key, metadata)
+
+    storage.upload_file.side_effect = fail_orders_upload
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_PARTIAL
+    assert result.error is not None
+    assert "1 of 2 files failed ingestion" in result.error
+    assert "orders.csv" in result.error
+    assert "Simulated network failure" in result.error
+
+    run_payload = json.loads(
+        store[f"olist/ingestion_runs/{result.run_id}.json"]["body"].decode("utf-8")
+    )
+    assert run_payload["error"] == result.error
+
+
+def test_multiple_file_failures_populate_concise_run_error_summary(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, _ = _make_in_memory_storage()
+    real_upload = storage.upload_file.side_effect
+
+    def fail_all_csv_uploads(
+        local_path: str | Path,
+        bucket: str,
+        object_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        if object_key.endswith(".csv"):
+            raise S3StorageError("Simulated network failure")
+        real_upload(local_path, bucket, object_key, metadata)
+
+    storage.upload_file.side_effect = fail_all_csv_uploads
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    result = service.ingest(tmp_path, EXPECTED_FILES)
+
+    assert result.status == RUN_STATUS_FAILED
+    assert result.error is not None
+    assert "2 of 2 files failed ingestion" in result.error
+    assert "customers.csv" in result.error
+    assert "orders.csv" in result.error
+    assert all(f.error == "Simulated network failure" for f in result.files)
+
+
+def test_run_manifest_publication_failure_raises_error_carrying_result(
+    tmp_path: Path,
+) -> None:
+    _create_dataset(tmp_path)
+    storage, store = _make_in_memory_storage()
+    real_upload = storage.upload_file.side_effect
+
+    def fail_run_manifest_upload(
+        local_path: str | Path,
+        bucket: str,
+        object_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> None:
+        if "/ingestion_runs/" in object_key:
+            raise S3StorageError("Run manifest S3 timeout")
+        real_upload(local_path, bucket, object_key, metadata)
+
+    storage.upload_file.side_effect = fail_run_manifest_upload
+    service = BronzeIngestionService(storage=storage, bucket=BUCKET)
+
+    with pytest.raises(RunManifestPublicationError) as exc_info:
+        service.ingest(tmp_path, EXPECTED_FILES)
+
+    err = exc_info.value
+    assert isinstance(err.cause, S3StorageError)
+    assert "Run manifest S3 timeout" in str(err.cause)
+
+    assert err.result.status == RUN_STATUS_SUCCESS
+    assert err.result.error is None
+    assert len(err.result.files) == len(EXPECTED_FILES)
+    assert all(f.status == FILE_STATUS_UPLOADED for f in err.result.files)
+
+    assert f"olist/snapshots/{err.result.snapshot_id}/manifest.json" in store
+    assert f"olist/ingestion_runs/{err.result.run_id}.json" not in store

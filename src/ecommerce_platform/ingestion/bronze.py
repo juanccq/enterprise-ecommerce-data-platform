@@ -60,6 +60,42 @@ class IngestionResult:
     error: str | None = None
 
 
+class RunManifestPublicationError(Exception):
+    """Raised when publishing the S3 run manifest fails after IngestionResult is built."""
+
+    def __init__(
+        self,
+        message: str,
+        result: IngestionResult,
+        cause: Exception,
+    ) -> None:
+        super().__init__(message)
+        self.result = result
+        self.cause = cause
+
+
+def _build_run_error_summary(
+    file_results: tuple[FileIngestionResult, ...],
+) -> str | None:
+    """Build a concise run-level error summary when one or more files fail."""
+    failed_files = [item for item in file_results if item.status == FILE_STATUS_FAILED]
+    if not failed_files:
+        return None
+
+    total = len(file_results)
+    if len(failed_files) == 1:
+        failed = failed_files[0]
+        return (
+            f"1 of {total} files failed ingestion ({failed.filename}: {failed.error})."
+        )
+
+    failed_names = ", ".join(item.filename for item in failed_files)
+    return (
+        f"{len(failed_files)} of {total} files failed ingestion "
+        f"({failed_names}). See file results for details."
+    )
+
+
 class BronzeIngestionService:
     """Ingest validated raw datasets into the S3 Bronze layer."""
 
@@ -158,34 +194,28 @@ class BronzeIngestionService:
                 )
 
         results_tuple = tuple(file_results)
-        execution_status = self._aggregate_status(
-            results=results_tuple,
-            expected_count=manifest.file_count,
-        )
-        run_error: str | None = (
-            str(conflict_error) if conflict_error is not None else None
-        )
+        succeeded_statuses = {FILE_STATUS_UPLOADED, FILE_STATUS_SKIPPED}
+        all_succeeded = all(item.status in succeeded_statuses for item in results_tuple)
+        any_succeeded = any(item.status in succeeded_statuses for item in results_tuple)
 
-        if execution_status == RUN_STATUS_SUCCESS:
+        run_error = _build_run_error_summary(results_tuple)
+
+        if all_succeeded:
             try:
                 self._publish_snapshot_manifest(manifest)
-            except SnapshotConflictError as exc:
+                execution_status = RUN_STATUS_SUCCESS
+            except (SnapshotConflictError, S3StorageError) as exc:
+                execution_status = RUN_STATUS_FAILED
+                run_error = str(exc)
                 logger.error(
-                    "Snaphost manifest conflict for snapshot_id=%s: %s",
+                    "Snapshot manifest publication failed for snapshot_id=%s: %s",
                     manifest.snapshot_id,
                     exc,
                 )
-                execution_status = RUN_STATUS_FAILED
-                run_error = str(exc)
-                conflict_error = exc
-            except S3StorageError as exc:
-                logger.error(
-                    "Failed to publish snapshot manifest for snapshot_id=%s: %s",
-                    manifest.snapshot_id,
-                    exc,
-                )
-                execution_status = RUN_STATUS_FAILED
-                run_error = str(exc)
+        elif any_succeeded:
+            execution_status = RUN_STATUS_PARTIAL
+        else:
+            execution_status = RUN_STATUS_FAILED
 
         completed_at = datetime.now(UTC).isoformat()
         ingestion_result = IngestionResult(
@@ -435,25 +465,37 @@ class BronzeIngestionService:
             "error": result.error,
             "files": [asdict(item) for item in result.files],
         }
-        json_text = json.dumps(payload, indent=2, sort_keys=True)
+
         try:
-            self._upload_json_text(
-                json_text=json_text,
-                object_key=run_key,
-                filename=f"{result.run_id}.json",
-                metadata={
-                    "run-id": result.run_id,
-                    "snapshot-id": result.snapshot_id,
-                },
-            )
-        except S3StorageError:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                manifest_path = Path(tmp_dir) / f"{result.run_id}.json"
+                manifest_path.write_text(
+                    json.dumps(payload, indent=2),
+                    encoding="utf-8",
+                )
+                self._storage.upload_file(
+                    local_path=manifest_path,
+                    bucket=self._bucket,
+                    object_key=run_key,
+                    metadata={
+                        "run-id": result.run_id,
+                        "snapshot-id": result.snapshot_id,
+                    },
+                )
+        except S3StorageError as exc:
             logger.error(
-                "Failed to persist run manifest for run_id=%s at 's3://%s/%s'",
-                result.run_id,
+                "Failed to publish run manifest 's3://%s/%s' for run_id=%s: %s",
                 self._bucket,
                 run_key,
+                result.run_id,
+                exc,
             )
-            raise
+            raise RunManifestPublicationError(
+                f"Failed to publish ru manifest 's3://{self._bucket}/{run_key}' "
+                f"for run_id={result.run_id}: {exc}",
+                result=result,
+                cause=exc,
+            ) from exc
 
     def _upload_json_text(
         self,
